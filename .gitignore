@@ -1,6 +1,7 @@
 #PROJECT SPECIFIC
 outputs/
 paper_explorer.db
+paper_explorer.db-*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

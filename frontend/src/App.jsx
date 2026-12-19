@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import GraphView from './components/GraphView';
 import { Search, Layers, ChevronRight } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:8000";
+const API_BASE = import.meta.env.VITE_API_BASE || "";
 
 function App() {
   const [data, setData] = useState({ nodes: [], links: [] });
@@ -16,7 +16,7 @@ function App() {
     try {
       // If it looks like a full URL, we might need to handle it carefully
       // The backend normalize_doi should handle it, but we'll try to keep it clean
-      const response = await fetch(`${API_BASE}/graph?doi=${encodeURIComponent(doi)}&depth=${currentDepth}`);
+      const response = await fetch(`${API_BASE}/api/graph?doi=${encodeURIComponent(doi)}&depth=${currentDepth}`);
 
       if (!response.ok) {
         throw new Error(`Failed to fetch graph: ${response.status}`);
@@ -104,7 +104,7 @@ function App() {
               <Layers className="w-4 h-4 text-primary" />
               <span>Depth: {depth}</span>
               <input
-                type="range" min="1" max="3" step="1"
+                type="range" min="1" max="2" step="1"
                 value={depth}
                 onChange={(e) => setDepth(parseInt(e.target.value))}
                 className="w-20 h-1 accent-primary bg-white/10 rounded-lg appearance-none cursor-pointer"

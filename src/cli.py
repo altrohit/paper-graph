@@ -1,7 +1,7 @@
 from typing import Dict
 from rich.console import Console
 from rich.table import Table
-from .api_client import PaperAPIClient
+from .api_client import PaperAPIClient, PaperAPIError
 from .paper_graph import PaperGraph
 from .utils import normalize_doi
 
@@ -22,8 +22,12 @@ class PaperExplorerCLI:
         doi = normalize_doi(doi)
         
         # Fetch paper data
-        paper_data = self.api_client.fetch_paper_by_doi(doi)
-        
+        try:
+            paper_data = self.api_client.fetch_paper_by_doi(doi)
+        except PaperAPIError as e:
+            self.console.print(f"[red]{e}[/red]")
+            return
+
         if not paper_data:
             self.console.print("[red]No paper data found![/red]")
             return

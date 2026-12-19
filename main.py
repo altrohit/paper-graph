@@ -1,7 +1,7 @@
 import sys
+
 from src.cli import PaperExplorerCLI
-# from app import PaperExplorerApp
-from src.app import PaperExplorerApp
+
 
 def main_cli():
     if len(sys.argv) < 2:
@@ -14,8 +14,9 @@ def main_cli():
 
 
 def main():
-    app = PaperExplorerApp()
-    app.run()
+    from server import run_server
+    run_server()
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

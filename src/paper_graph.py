@@ -3,6 +3,8 @@ from typing import Dict
 import networkx as nx
 import matplotlib.pyplot as plt
 
+from .utils import paper_identifier
+
 class PaperGraph:
     def __init__(self):
         self.graph = nx.DiGraph()
@@ -14,7 +16,7 @@ class PaperGraph:
         Args:
             paper_data (Dict): Paper metadata with related papers
         """
-        self.graph.clear()  # instance is reused across searches (Dash app)
+        self.graph.clear()  # instance is reused across searches
         # Add main paper as central node
         main_doi = paper_data.get("doi", "unknown_main")
         main_title = paper_data.get("title", "Unknown Paper")
@@ -23,7 +25,7 @@ class PaperGraph:
         # Add cited papers (papers this paper cites)
         cited_papers = paper_data.get("cited_papers", [])
         for cited in cited_papers:
-            cited_doi = cited.get("doi") or f"unknown_cited_{cited.get('title')}"
+            cited_doi = paper_identifier(cited) or f"unknown_cited_{cited.get('title')}"
             cited_title = cited.get("title", "Unknown Cited Paper")
             self.graph.add_node(cited_doi, title=cited_title, type="cited")
             # Blue edges for papers cited by the main paper
@@ -32,7 +34,7 @@ class PaperGraph:
         # Add referencing papers (papers that cite this paper)
         referencing_papers = paper_data.get("related_papers", [])
         for referencing in referencing_papers:
-            ref_doi = referencing.get("doi") or f"unknown_ref_{referencing.get('title')}"
+            ref_doi = paper_identifier(referencing) or f"unknown_ref_{referencing.get('title')}"
             ref_title = referencing.get("title", "Unknown Referencing Paper")
             self.graph.add_node(ref_doi, title=ref_title, type="referencing")
             # Red edges for papers referencing the main paper
