@@ -2,104 +2,89 @@ import re
 import requests
 import json
 import os
+import time
 from typing import Dict, List
 from dotenv import load_dotenv
+from .utils import normalize_doi
 
 load_dotenv()
 
 class PaperAPIClient:
     def __init__(self):
         # Configure API clients
-        self.semantic_scholar_base_url = "https://api.semanticscholar.org/v1"
-        self.crossref_base_url = "https://api.crossref.org/works"
+        self.semantic_scholar_base_url = "https://api.semanticscholar.org/graph/v1"
+        self.api_key = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
 
-    def fetch_paper_by_doi(self, doi: str) -> Dict:
+    def fetch_paper_by_doi(self, doi: str):
         """
-        Fetch paper details using DOI from Semantic Scholar
-        
-        Args:
-            doi (str): Digital Object Identifier of the paper
-        
-        Returns:
-            Dict: Paper metadata and related papers
+        Fetch paper details using DOI from Semantic Scholar Graph API.
+        Returns None on any failure (callers must not persist that).
         """
         try:
-            # Extract DOI from DOI link if necessary
-            if doi.startswith("http"):
-                doi = re.search(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", doi, re.IGNORECASE).group(0)
-            
-            # Semantic Scholar API call
-            ss_url = f"{self.semantic_scholar_base_url}/paper/{doi}"
-            response = requests.get(ss_url)
+            doi = normalize_doi(doi)
+            if not doi:
+                return None
+
+            fields = "title,authors,year,abstract,citations.title,citations.paperId,citations.externalIds,citations.year,references.title,references.paperId,references.externalIds,references.year"
+            ss_url = f"{self.semantic_scholar_base_url}/paper/{doi}?fields={fields}"
+
+            headers = {}
+            if self.api_key:
+                headers["x-api-key"] = self.api_key
+
+            response = requests.get(ss_url, headers=headers, timeout=10)
+            if response.status_code == 429:  # rate limited: back off once, then give up
+                retry_after = min(float(response.headers.get("Retry-After", 1) or 1), 5)
+                time.sleep(retry_after)
+                response = requests.get(ss_url, headers=headers, timeout=10)
             
             if response.status_code == 200:
                 paper_data = response.json()
                 
-                # Fetch related papers
-                related_papers = self._fetch_related_papers(paper_data)
+                # Format authors
+                authors = [author.get("name", "Unknown") for author in paper_data.get("authors", [])]
                 
-                # Fetch cited papers
-                cited_papers = self._fetch_cited_papers(paper_data)
+                # Format citations and references
+                # Note: 'citations' in S2 Graph API are papers that cite THIS paper
+                # 'references' are papers THIS paper cites.
+                citations = self._format_paper_list(paper_data.get("citations", []))
+                references = self._format_paper_list(paper_data.get("references", []))
                 
                 return {
+                    "doi": doi,
                     "title": paper_data.get("title", "Unknown"),
-                    "authors": [author.get("name", "Unknown") for author in paper_data.get("authors", [])],
+                    "authors": authors,
                     "year": paper_data.get("year"),
-                    "related_papers": related_papers,
-                    "cited_papers": cited_papers
+                    "abstract": paper_data.get("abstract", ""),
+                    "related_papers": citations[:10], # Keep previous limit
+                    "cited_papers": references[:10]   # Keep previous limit
                 }
             else:
-                raise Exception(f"Failed to fetch paper. Status code: {response.status_code}")
+                print(f"Error fetching paper {doi}: status {response.status_code}")
+                return None
 
         except Exception as e:
             print(f"Error fetching paper: {e}")
-            return {}
+            return None
 
-    def _fetch_related_papers(self, paper_data: Dict, limit: int = 10) -> List[Dict]:
-        """
-        Extract related papers from Semantic Scholar response
-        
-        Args:
-            paper_data (Dict): Original paper data
-            limit (int, optional): Max number of related papers. Defaults to 10.
-        
-        Returns:
-            List[Dict]: List of related paper details
-        """
-        related = []
-        citations = paper_data.get("citations", [])[:limit]
-        
-        for citation in citations:
-            related.append({
-                "title": citation.get("title", "Unknown"),
-                "doi": citation.get("doi"),
-                "year": citation.get("year")
+    def _format_paper_list(self, papers: List[Dict]) -> List[Dict]:
+        """Helper to format paper data from S2 Graph API list"""
+        if not papers:
+            return []
+            
+        formatted = []
+        for p in papers:
+            if not p:
+                continue
+            # S2 Graph API nested DOI in externalIds
+            doi = p.get("externalIds", {}).get("DOI") if p.get("externalIds") else None
+            formatted.append({
+                "title": p.get("title", "Unknown"),
+                "doi": doi,
+                "paperId": p.get("paperId"),
+                "year": p.get("year")
             })
-        
-        return related
-    
-    def _fetch_cited_papers(self, paper_data: Dict, limit: int = 10) -> List[Dict]:
-        """
-        Extract papers cited by the original paper
-        
-        Args:
-            paper_data (Dict): Original paper data
-            limit (int, optional): Max number of cited papers. Defaults to 10.
-        
-        Returns:
-            List[Dict]: List of cited paper details
-        """
-        cited = []
-        references = paper_data.get("references", [])[:limit]
-        
-        for reference in references:
-            cited.append({
-                "title": reference.get("title", "Unknown"),
-                "doi": reference.get("doi"),
-                "year": reference.get("year")
-            })
-        
-        return cited
+        return formatted
     
     def save_to_json(self, data: Dict, filename: str = "paper_data.json"):
         """

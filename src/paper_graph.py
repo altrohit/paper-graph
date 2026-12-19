@@ -14,25 +14,29 @@ class PaperGraph:
         Args:
             paper_data (Dict): Paper metadata with related papers
         """
+        self.graph.clear()  # instance is reused across searches (Dash app)
         # Add main paper as central node
+        main_doi = paper_data.get("doi", "unknown_main")
         main_title = paper_data.get("title", "Unknown Paper")
-        self.graph.add_node(main_title, type="main")
+        self.graph.add_node(main_doi, title=main_title, type="main")
 
         # Add cited papers (papers this paper cites)
         cited_papers = paper_data.get("cited_papers", [])
         for cited in cited_papers:
+            cited_doi = cited.get("doi") or f"unknown_cited_{cited.get('title')}"
             cited_title = cited.get("title", "Unknown Cited Paper")
-            self.graph.add_node(cited_title, type="cited")
+            self.graph.add_node(cited_doi, title=cited_title, type="cited")
             # Blue edges for papers cited by the main paper
-            self.graph.add_edge(main_title, cited_title, color='blue', type='cited')
+            self.graph.add_edge(main_doi, cited_doi, color='blue', type='cited')
 
         # Add referencing papers (papers that cite this paper)
         referencing_papers = paper_data.get("related_papers", [])
         for referencing in referencing_papers:
+            ref_doi = referencing.get("doi") or f"unknown_ref_{referencing.get('title')}"
             ref_title = referencing.get("title", "Unknown Referencing Paper")
-            self.graph.add_node(ref_title, type="referencing")
+            self.graph.add_node(ref_doi, title=ref_title, type="referencing")
             # Red edges for papers referencing the main paper
-            self.graph.add_edge(ref_title, main_title, color='red', type='referencing')
+            self.graph.add_edge(ref_doi, main_doi, color='red', type='referencing')
 
     def visualize(self, output_file: str = "paper_network.png"):
         """
@@ -85,7 +89,8 @@ class PaperGraph:
                                 alpha=0.6)
         
         # Draw labels
-        nx.draw_networkx_labels(self.graph, pos, font_size=8, font_weight='bold')
+        labels = nx.get_node_attributes(self.graph, 'title')
+        nx.draw_networkx_labels(self.graph, pos, labels=labels, font_size=8, font_weight='bold')
         
         plt.title("Comprehensive Research Paper Network", fontsize=16, fontweight='bold')
         plt.axis('off')

@@ -3,6 +3,7 @@ from rich.console import Console
 from rich.table import Table
 from .api_client import PaperAPIClient
 from .paper_graph import PaperGraph
+from .utils import normalize_doi
 
 class PaperExplorerCLI:
     def __init__(self):
@@ -17,6 +18,9 @@ class PaperExplorerCLI:
         Args:
             doi (str): Digital Object Identifier of the paper
         """
+        # Normalize DOI
+        doi = normalize_doi(doi)
+        
         # Fetch paper data
         paper_data = self.api_client.fetch_paper_by_doi(doi)
         

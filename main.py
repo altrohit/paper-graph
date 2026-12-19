@@ -18,4 +18,7 @@ def main():
     app.run()
 
 if __name__ == "__main__":
-    main_cli()
+    if len(sys.argv) > 1:
+        main_cli()
+    else:
+        main()
