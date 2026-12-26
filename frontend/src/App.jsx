@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import GraphView from './components/GraphView';
 import { Search, Layers, ChevronRight } from 'lucide-react';
 
@@ -10,9 +10,25 @@ function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(false);
   const [depth, setDepth] = useState(1);
+  const requestSeq = useRef(0);
+  const pollTimer = useRef(null);
 
-  const fetchGraph = async (doi, currentDepth = 1) => {
-    setLoading(true);
+  const clearPoll = () => {
+    if (pollTimer.current) {
+      clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+  };
+
+  useEffect(() => () => {
+    requestSeq.current += 1;
+    clearPoll();
+  }, []);
+
+  const fetchGraph = async (doi, currentDepth = 1, pollCount = 0) => {
+    clearPoll();
+    const seq = ++requestSeq.current;
+    if (pollCount === 0) setLoading(true);
     try {
       // If it looks like a full URL, we might need to handle it carefully
       // The backend normalize_doi should handle it, but we'll try to keep it clean
@@ -23,21 +39,38 @@ function App() {
       }
 
       const json = await response.json();
+      if (seq !== requestSeq.current) return;
 
       if (json && json.nodes) {
         setData(json);
         // Auto-select the searched paper if it exists
         const mainNode = json.nodes.find(n => n.type === 'main');
-        if (mainNode) setSelectedPaper(mainNode);
+        if (mainNode) {
+          if (pollCount === 0) setSelectedPaper(mainNode);
+          else setSelectedPaper(prev => prev ?? mainNode);
+        }
+
+        // Stale/partial graphs are revalidated in the background on the server.
+        // Poll a few times so the cached view fills in without another click.
+        if ((json.partial || json.stale) && pollCount < 6) {
+          pollTimer.current = setTimeout(() => {
+            if (seq === requestSeq.current) {
+              fetchGraph(doi, currentDepth, pollCount + 1);
+            }
+          }, 1500);
+        }
       } else {
         setData({ nodes: [], links: [] });
       }
     } catch (error) {
+      if (seq !== requestSeq.current) return;
       console.error("Error fetching graph:", error);
       setData({ nodes: [], links: [] });
-      alert("Paper not found or error fetching data. Please check the DOI format.");
+      if (pollCount === 0) {
+        alert("Paper not found or error fetching data. Please check the DOI format.");
+      }
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   };
 

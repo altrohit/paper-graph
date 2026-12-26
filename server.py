@@ -1,9 +1,9 @@
-import asyncio
 import os
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from time import monotonic
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
@@ -12,21 +12,27 @@ from pydantic import BaseModel
 
 from src.api_client import PaperAPIClient, PaperNotFoundError, UpstreamError
 from src.database import PaperDatabase
-from src.utils import CACHE_VERSION, normalize_doi, paper_identifier
+from src.paper_service import PaperService
+from src.utils import normalize_doi
 
-app = FastAPI(title="Research Paper Explorer")
-
-db = PaperDatabase()
+db = PaperDatabase(os.getenv("PAPER_DB_PATH", "paper_explorer.db"))
 api_client = PaperAPIClient()
+service = PaperService(db, api_client)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await service.aclose()
+
+
+app = FastAPI(title="Research Paper Explorer", lifespan=lifespan)
 
 FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
 
-MAX_NODES = 250
-MAX_FETCHES = 50
 MAX_DEPTH = 2
-CONCURRENCY = 5
-_semaphore = asyncio.Semaphore(CONCURRENCY)
-_graph_semaphore = asyncio.Semaphore(2)
 
 RATE_LIMIT_WINDOW = 60.0
 RATE_LIMIT_MAX = int(os.getenv("API_RATE_LIMIT_PER_MINUTE", "60"))
@@ -66,43 +72,10 @@ class PaperLink(BaseModel):
 class GraphResponse(BaseModel):
     nodes: List[PaperNode]
     links: List[PaperLink]
-
-
-def _author_string(authors) -> Optional[str]:
-    if not authors:
-        return None
-    if isinstance(authors, str):
-        return authors
-    parts = [a.get("name", "") if isinstance(a, dict) else str(a) for a in authors]
-    return ", ".join(p for p in parts if p) or None
-
-
-async def _fetch_paper(doi: str, refresh: bool = False) -> Dict:
-    """DB first, else Semantic Scholar (sync client run in a thread)."""
-    cached = db.get_paper_by_doi(doi)
-    fresh = cached is not None and cached.get("cache_version", 1) >= CACHE_VERSION
-    if fresh and not refresh:
-        return cached
-
-    try:
-        async with _semaphore:
-            data = await asyncio.to_thread(api_client.fetch_paper_by_doi, doi)
-    except (PaperNotFoundError, UpstreamError):
-        if cached is not None:
-            return cached  # stale cache fallback on upstream failure/refresh miss
-        raise
-
-    db.upsert_paper(data)
-    return data
-
-
-async def _fetch_root(doi: str, refresh: bool = False) -> Dict:
-    try:
-        return await _fetch_paper(doi, refresh=refresh)
-    except PaperNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Paper not found: {doi}")
-    except UpstreamError as e:
-        raise HTTPException(status_code=502, detail=f"Upstream API error: {e}")
+    # True when some cached data is being revalidated in the background.
+    stale: bool = False
+    # True when a follow-up fetch is needed to complete deeper levels.
+    partial: bool = False
 
 
 @app.get("/api/health")
@@ -119,7 +92,12 @@ async def search_paper(
     doi = normalize_doi(search_term)
     if not doi:
         raise HTTPException(status_code=400, detail="Invalid DOI/Identifier")
-    return await _fetch_root(doi, refresh=refresh)
+    try:
+        return await service.get_paper(doi, refresh=refresh)
+    except PaperNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Paper not found: {doi}")
+    except UpstreamError as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream API error: {exc}")
 
 
 @app.get("/api/graph", response_model=GraphResponse)
@@ -132,95 +110,13 @@ async def get_graph(
     root = normalize_doi(doi)
     if not root:
         raise HTTPException(status_code=400, detail="Invalid DOI/Identifier")
-
-    async with _graph_semaphore:
-        nodes: Dict[str, PaperNode] = {}
-        links: Dict[tuple, PaperLink] = {}
-
-        def add_node(node_id: str, title, year, authors, node_type: str):
-            if node_id not in nodes:
-                nodes[node_id] = PaperNode(id=node_id, title=title or "Unknown",
-                                           year=year, authors=_author_string(authors),
-                                           type=node_type)
-
-        def add_link(source: str, target: str, link_type: str):
-            if source != target:
-                links.setdefault((source, target, link_type),
-                                 PaperLink(source=source, target=target, type=link_type))
-
-        root_data = await _fetch_root(root, refresh=refresh)
-        add_node(root, root_data.get("title"), root_data.get("year"),
-                 root_data.get("authors"), "main")
-
-        # Breadth-first by level. Neighbours at the deepest level become stub
-        # nodes (title/year from the parent's list) instead of costing a fetch
-        # each, so every link target exists and no level explodes unboundedly.
-        frontier = {root: root_data}
-        attempted = {root}
-        fetches_used = 0
-
-        for level in range(depth):
-            next_frontier: Dict[str, None] = {}
-
-            for cur_id, data in frontier.items():
-                for p in data.get("cited_papers", []) or []:
-                    nid = paper_identifier(p)
-                    if not nid:
-                        continue
-                    if nid not in nodes and len(nodes) >= MAX_NODES:
-                        continue
-                    add_node(nid, p.get("title"), p.get("year"), None, "neighbor")
-                    add_link(cur_id, nid, "cited")
-                    if nid not in attempted:
-                        next_frontier.setdefault(nid, None)
-
-                for p in data.get("related_papers", []) or []:
-                    nid = paper_identifier(p)
-                    if not nid:
-                        continue
-                    if nid not in nodes and len(nodes) >= MAX_NODES:
-                        continue
-                    add_node(nid, p.get("title"), p.get("year"), None, "neighbor")
-                    add_link(nid, cur_id, "referencing")
-                    if nid not in attempted:
-                        next_frontier.setdefault(nid, None)
-
-            if level == depth - 1 or not next_frontier:
-                break
-
-            budget = MAX_FETCHES - fetches_used
-            if budget <= 0:
-                break
-            targets = list(next_frontier)[:budget]
-            fetches_used += len(targets)
-            attempted.update(targets)
-
-            results = await asyncio.gather(
-                *(_fetch_paper(nid, refresh=refresh) for nid in targets),
-                return_exceptions=True,
-            )
-            frontier = {}
-            for nid, result in zip(targets, results):
-                if isinstance(result, Exception):
-                    if not isinstance(result, (PaperNotFoundError, UpstreamError)):
-                        print(f"Unexpected error fetching {nid}: {result!r}")
-                    continue
-                if not result:
-                    continue
-                frontier[nid] = result
-                node = nodes.get(nid)
-                if node is not None:
-                    if result.get("year") is not None:
-                        node.year = result.get("year")
-                    node.authors = _author_string(result.get("authors")) or node.authors
-                    if result.get("title"):
-                        node.title = result["title"]
-            if not frontier:
-                break
-
-        # Drop any link whose endpoint never materialised (stubs make this rare)
-        links = {k: v for k, v in links.items() if v.source in nodes and v.target in nodes}
-        return GraphResponse(nodes=list(nodes.values()), links=list(links.values()))
+    try:
+        result = await service.get_graph(root, depth=depth, refresh=refresh)
+    except PaperNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Paper not found: {root}")
+    except UpstreamError as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream API error: {exc}")
+    return GraphResponse(**result)
 
 
 # Serve the built React app from the same origin. API routes above take
