@@ -1,289 +1,527 @@
+from __future__ import annotations
+
 import json
 import sqlite3
 import threading
-import traceback
-from contextlib import closing
+import time
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from .utils import normalize_doi, paper_identifier
+from .utils import CACHE_VERSION, normalize_doi, paper_identifier
+
+SCHEMA_VERSION = 3
+
+
+def _chunks(items: Sequence, size: int = 400) -> Iterator[Sequence]:
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _parse_legacy_timestamp(value, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return default
 
 
 class PaperDatabase:
-    def __init__(self, db_path: str = 'paper_explorer.db'):
-        """
-        Initialize SQLite database for paper exploration
+    """SQLite-backed local graph store.
 
-        Args:
-            db_path (str): Path to the SQLite database file
-        """
+    A single persistent connection is kept for the process (WAL mode,
+    ``synchronous=NORMAL``), and schema upgrades run once via
+    ``PRAGMA user_version`` instead of re-normalising every row on each boot.
+    """
+
+    def __init__(self, db_path: str = "paper_explorer.db"):
         self.db_path = db_path
         self._write_lock = threading.RLock()
-        self._create_tables()
-
-    def _connect(self) -> sqlite3.Connection:
-        """Open a connection with row factory and busy timeout."""
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
-        return conn
-
-    def _create_tables(self):
-        """
-        Create tables and normalize legacy cached rows.
-        """
-        with closing(self._connect()) as conn:
-            conn.execute("PRAGMA journal_mode = WAL")
-            with conn:
-                cursor = conn.cursor()
-
-                # Papers table
-                cursor.execute('''
-                CREATE TABLE IF NOT EXISTS papers (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    doi TEXT UNIQUE,
-                    title TEXT,
-                    authors TEXT,
-                    year INTEGER,
-                    abstract TEXT,
-                    field TEXT,
-                    retrieved_at TEXT,
-                    raw_data TEXT
-                )
-                ''')
-
-                # Separate references table
-                cursor.execute('''
-                CREATE TABLE IF NOT EXISTS paper_references (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source_doi TEXT,
-                    target_doi TEXT,
-                    reference_type TEXT,
-                    UNIQUE(source_doi, target_doi)
-                )
-                ''')
-
-                # Drop rows polluted by failed fetches (empty/default DOI, see upsert guard)
-                cursor.execute("DELETE FROM papers WHERE doi IS NULL OR trim(doi) = ''")
-                self._normalize_existing_data(cursor)
-
-    def _normalize_existing_data(self, cursor: sqlite3.Cursor):
-        """Repair legacy rows: canonical identifiers in papers and paper_references."""
-        # Rebuild references table only if any identifier needs normalizing.
-        refs = cursor.execute(
-            "SELECT source_doi, target_doi, reference_type FROM paper_references"
-        ).fetchall()
-        needs_rebuild = any(
-            not (r["source_doi"] or "")
-            or not (r["target_doi"] or "")
-            or normalize_doi(r["source_doi"]) != r["source_doi"]
-            or normalize_doi(r["target_doi"]) != r["target_doi"]
-            for r in refs
+        self._conn = sqlite3.connect(
+            self.db_path, timeout=5.0, check_same_thread=False
         )
-        if needs_rebuild:
-            cursor.execute("DELETE FROM paper_references")
-            for r in refs:
-                source = normalize_doi(r["source_doi"] or "")
-                target = normalize_doi(r["target_doi"] or "")
-                if source and target:
-                    cursor.execute('''
-                    INSERT OR IGNORE INTO paper_references
-                    (source_doi, target_doi, reference_type)
-                    VALUES (?, ?, ?)
-                    ''', (source, target, r["reference_type"]))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._migrate()
 
-        # Normalize paper DOIs; keep the newest row when duplicates collapse.
-        # Keyed on the existing doi value (not an id column): older DBs defined
-        # papers without an id column / with doi as PRIMARY KEY.
-        rows = cursor.execute(
-            "SELECT doi, raw_data FROM papers ORDER BY retrieved_at DESC"
-        ).fetchall()
-        keepers = {}
-        duplicate_dois = []
-        for row in rows:
-            old_doi = row["doi"] or ""
-            canonical = normalize_doi(old_doi)
-            if not canonical or canonical in keepers:
-                duplicate_dois.append(old_doi)
-                continue
+    def close(self) -> None:
+        with self._write_lock:
             try:
-                raw = json.loads(row["raw_data"]) if row["raw_data"] else {}
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+    # ------------------------------------------------------------------
+    # Schema / migration
+    # ------------------------------------------------------------------
+    def _table_columns(self, table: str) -> set:
+        try:
+            return {
+                row["name"]
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+        except sqlite3.Error:
+            return set()
+
+    def _migrate(self) -> None:
+        current = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if current >= SCHEMA_VERSION:
+            return
+        with self._write_lock:
+            with self._conn:
+                if current < 3:
+                    self._migrate_to_v3()
+                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _create_v3_tables(self, conn: sqlite3.Connection, papers: str, edges: str) -> None:
+        conn.execute(f'''
+            CREATE TABLE {papers} (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                year INTEGER,
+                authors TEXT,
+                abstract TEXT,
+                field TEXT,
+                fetched_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                cache_version INTEGER NOT NULL DEFAULT {CACHE_VERSION}
+            )
+        ''')
+        conn.execute(f'''
+            CREATE TABLE {edges} (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                edge_type TEXT NOT NULL CHECK(edge_type IN ('cited', 'referencing')),
+                position INTEGER NOT NULL DEFAULT 0,
+                target_title TEXT,
+                target_year INTEGER,
+                PRIMARY KEY (source_id, edge_type, target_id)
+            )
+        ''')
+
+    def _insert_edges(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        source_id: str,
+        edge_type: str,
+        neighbors,
+    ) -> None:
+        if not isinstance(neighbors, list):
+            return
+        seen = set()
+        position = 0
+        for item in neighbors:
+            if not isinstance(item, dict):
+                continue
+            target_id = paper_identifier(item)
+            if not target_id or target_id == source_id or target_id in seen:
+                continue
+            seen.add(target_id)
+            conn.execute(
+                f'''
+                INSERT OR IGNORE INTO {table}
+                (source_id, target_id, edge_type, position, target_title, target_year)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ''',
+                (
+                    source_id,
+                    target_id,
+                    edge_type,
+                    position,
+                    item.get("title") or "Unknown",
+                    item.get("year"),
+                ),
+            )
+            position += 1
+
+    def _migrate_to_v3(self) -> None:
+        conn = self._conn
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        legacy_paper_columns = self._table_columns("papers") if "papers" in tables else set()
+        legacy_papers = "papers" in tables and (
+            "doi" in legacy_paper_columns or "raw_data" in legacy_paper_columns
+        )
+        legacy_refs = "paper_references" in tables
+
+        # Tables already match the v3 shape (only user_version was lost).
+        if "papers" in tables and not legacy_papers:
+            if "paper_edges" not in tables:
+                self._create_v3_tables(conn, "papers_v3", "paper_edges")
+                conn.execute("DROP TABLE IF EXISTS papers_v3")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_paper_edges_source "
+                         "ON paper_edges(source_id, edge_type, position)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_papers_expires "
+                         "ON papers(expires_at)")
+            return
+
+        conn.execute("DROP TABLE IF EXISTS papers_v3")
+        conn.execute("DROP TABLE IF EXISTS paper_edges_v3")
+        self._create_v3_tables(conn, "papers_v3", "paper_edges_v3")
+
+        if legacy_papers:
+            self._copy_legacy_rows(conn, legacy_refs=legacy_refs)
+
+            conn.execute("DROP TABLE IF EXISTS paper_references")
+            conn.execute("DROP TABLE IF EXISTS paper_edges")
+            conn.execute("DROP TABLE IF EXISTS papers")
+            conn.execute("ALTER TABLE papers_v3 RENAME TO papers")
+            conn.execute("ALTER TABLE paper_edges_v3 RENAME TO paper_edges")
+        else:
+            # Fresh database (or only an orphaned legacy references table).
+            if legacy_refs:
+                conn.execute("DROP TABLE IF EXISTS paper_references")
+            conn.execute("ALTER TABLE papers_v3 RENAME TO papers")
+            conn.execute("ALTER TABLE paper_edges_v3 RENAME TO paper_edges")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paper_edges_source "
+            "ON paper_edges(source_id, edge_type, position)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_papers_expires ON papers(expires_at)"
+        )
+
+    def _copy_legacy_rows(
+        self, conn: sqlite3.Connection, *, legacy_refs: bool
+    ) -> None:
+        now = time.time()
+        rows = conn.execute(
+            "SELECT * FROM papers ORDER BY retrieved_at DESC"
+        ).fetchall()
+
+        legacy_edges: Dict[Tuple[str, str], List[Dict]] = {}
+        if legacy_refs:
+            try:
+                ref_rows = conn.execute(
+                    '''
+                    SELECT r.source_doi, r.target_doi, r.reference_type,
+                           p.title, p.year
+                    FROM paper_references r
+                    LEFT JOIN papers p ON p.doi = r.target_doi
+                    '''
+                ).fetchall()
+            except sqlite3.Error:
+                ref_rows = []
+            kind_map = {"citing": "referencing", "cited": "cited"}
+            for ref in ref_rows:
+                source = normalize_doi(ref["source_doi"] or "") or (ref["source_doi"] or "")
+                target = normalize_doi(ref["target_doi"] or "") or (ref["target_doi"] or "")
+                kind = kind_map.get(ref["reference_type"], ref["reference_type"])
+                if not source or not target or kind not in ("cited", "referencing"):
+                    continue
+                legacy_edges.setdefault((source, kind), []).append({
+                    "doi": target,
+                    "title": ref["title"] or "Unknown",
+                    "year": ref["year"],
+                })
+
+        seen_sources = set()
+        for row in rows:
+            keys = set(row.keys())
+            raw: Dict = {}
+            if "raw_data" in keys and row["raw_data"]:
+                try:
+                    parsed = json.loads(row["raw_data"])
+                    if isinstance(parsed, dict):
+                        raw = parsed
+                except (TypeError, ValueError):
+                    raw = {}
+
+            doi_value = row["doi"] if "doi" in keys else raw.get("doi")
+            canonical = normalize_doi(doi_value or "") or ""
+            if not canonical or canonical in seen_sources:
+                continue
+            seen_sources.add(canonical)
+
+            title = (
+                (row["title"] if "title" in keys and row["title"] else None)
+                or raw.get("title")
+                or "Unknown"
+            )
+
+            authors_value = row["authors"] if "authors" in keys else raw.get("authors")
+            if isinstance(authors_value, str):
+                try:
+                    authors = json.loads(authors_value)
+                except (TypeError, ValueError):
+                    authors = [authors_value] if authors_value else []
+            elif isinstance(authors_value, list):
+                authors = authors_value
+            else:
+                authors = raw.get("authors") or []
+            if not isinstance(authors, list):
+                authors = []
+
+            year = row["year"] if "year" in keys else raw.get("year")
+            if year in (0, None):
+                year = raw.get("year") if raw.get("year") not in (0,) else None
+                if year == 0:
+                    year = None
+
+            abstract = (
+                row["abstract"]
+                if "abstract" in keys and row["abstract"] is not None
+                else (raw.get("abstract") or "")
+            )
+            field_value = (
+                row["field"] if "field" in keys and row["field"] else None
+            ) or raw.get("field") or "Unknown"
+            retrieved_at = row["retrieved_at"] if "retrieved_at" in keys else None
+            fetched_at = _parse_legacy_timestamp(retrieved_at, now)
+            try:
+                cache_version = int(raw.get("cache_version", 1) or 1)
             except (TypeError, ValueError):
-                raw = {}
-            if not isinstance(raw, dict):
-                raw = {}
-            keepers[canonical] = (old_doi, raw)
+                cache_version = 1
 
-        for old_doi in duplicate_dois:
-            cursor.execute("DELETE FROM papers WHERE doi = ?", (old_doi,))
+            conn.execute(
+                '''
+                INSERT OR IGNORE INTO papers_v3
+                (id, title, year, authors, abstract, field, fetched_at,
+                 expires_at, cache_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''',
+                (
+                    canonical,
+                    title,
+                    year,
+                    json.dumps(authors),
+                    abstract,
+                    field_value,
+                    fetched_at,
+                    fetched_at,  # legacy rows are stale: serve, then refresh
+                    cache_version,
+                ),
+            )
 
-        for canonical, (old_doi, raw) in keepers.items():
-            if old_doi != canonical or raw.get("doi") != canonical:
-                raw["doi"] = canonical
-                cursor.execute(
-                    "UPDATE papers SET doi = ?, raw_data = ? WHERE doi = ?",
-                    (canonical, json.dumps(raw), old_doi),
+            cited = raw.get("cited_papers")
+            related = raw.get("related_papers")
+            if cited is None:
+                cited = legacy_edges.get((canonical, "cited"), [])
+            if related is None:
+                related = legacy_edges.get((canonical, "referencing"), [])
+            self._insert_edges(conn, "paper_edges_v3", canonical, "cited", cited)
+            self._insert_edges(
+                conn, "paper_edges_v3", canonical, "referencing", related
+            )
+
+    # ------------------------------------------------------------------
+    # Reads
+    # ------------------------------------------------------------------
+    def _neighbor_from_row(self, row: sqlite3.Row) -> Dict:
+        target = row["target_id"]
+        neighbor: Dict = {
+            "id": target,
+            "title": row["target_title"] or "Unknown",
+            "year": row["target_year"],
+        }
+        if target.startswith("DOI:"):
+            neighbor["doi"] = target[4:]
+        elif target.startswith("ARXIV:"):
+            neighbor["arxiv"] = target[6:]
+        elif target.startswith("S2:"):
+            neighbor["paperId"] = target[3:]
+        else:
+            neighbor["doi"] = target
+        return neighbor
+
+    def _row_to_paper(self, row: sqlite3.Row, edges: Dict[str, List[Dict]]) -> Dict:
+        try:
+            authors = json.loads(row["authors"]) if row["authors"] else []
+        except (TypeError, ValueError):
+            authors = []
+        if not isinstance(authors, list):
+            authors = []
+        return {
+            "id": row["id"],
+            "doi": row["id"],
+            "title": row["title"],
+            "authors": authors,
+            "year": row["year"],
+            "abstract": row["abstract"] or "",
+            "field": row["field"] or "Unknown",
+            "fetched_at": row["fetched_at"],
+            "expires_at": row["expires_at"],
+            "cache_version": row["cache_version"],
+            "cited_papers": edges.get("cited", []),
+            "related_papers": edges.get("referencing", []),
+        }
+
+    def get_edges_for_sources(self, identifiers: Iterable[str]) -> Dict[str, Dict[str, List[Dict]]]:
+        keys = []
+        seen = set()
+        for identifier in identifiers:
+            key = normalize_doi(identifier) or identifier
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+        result: Dict[str, Dict[str, List[Dict]]] = {}
+        for chunk in _chunks(keys):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f'''
+                SELECT source_id, target_id, edge_type, position,
+                       target_title, target_year
+                FROM paper_edges
+                WHERE source_id IN ({placeholders})
+                ORDER BY source_id, edge_type, position, target_id
+                ''',
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                bucket = result.setdefault(
+                    row["source_id"], {"cited": [], "referencing": []}
                 )
+                bucket[row["edge_type"]].append(self._neighbor_from_row(row))
+        return result
 
-    def upsert_paper(self, paper_data: Dict):
-        """
-        Insert or update paper data in the database
+    def get_papers(self, identifiers: Iterable[str]) -> Dict[str, Dict]:
+        keys = []
+        seen = set()
+        for identifier in identifiers:
+            key = normalize_doi(identifier) or identifier
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+        if not keys:
+            return {}
 
-        Args:
-            paper_data (Dict): Paper metadata
-        """
-        # Never persist a failed/empty fetch (api_client raises on failure)
-        if not paper_data:
-            return
-        doi = normalize_doi(paper_data.get('doi', ''))
-        if not doi:
-            return
+        rows_by_id: Dict[str, sqlite3.Row] = {}
+        for chunk in _chunks(keys):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT * FROM papers WHERE id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                rows_by_id[row["id"]] = row
 
-        stored_data = dict(paper_data)
-        stored_data['doi'] = doi
+        if not rows_by_id:
+            return {}
+        edges_by_source = self.get_edges_for_sources(list(rows_by_id))
+        return {
+            paper_id: self._row_to_paper(row, edges_by_source.get(paper_id, {}))
+            for paper_id, row in rows_by_id.items()
+        }
 
-        try:
-            with self._write_lock, closing(self._connect()) as conn:
-                with conn:
-                    cursor = conn.cursor()
-
-                    title = stored_data.get('title', 'Unknown Title')
-                    authors = json.dumps(stored_data.get('authors', []))
-                    year = stored_data.get('year', 0)
-                    abstract = stored_data.get('abstract', '')
-                    field = stored_data.get('field', 'Unknown')
-                    retrieved_at = datetime.now().isoformat()
-                    raw_data = json.dumps(stored_data)
-
-                    # Upsert paper data
-                    cursor.execute('''
-                    INSERT OR REPLACE INTO papers
-                    (doi, title, authors, year, abstract, field, retrieved_at, raw_data)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (doi, title, authors, year, abstract, field, retrieved_at, raw_data))
-
-                    # Clear existing references for this paper
-                    cursor.execute('DELETE FROM paper_references WHERE source_doi = ?', (doi,))
-
-                    # Insert references
-                    self._insert_references(doi, stored_data.get('related_papers', []), 'citing', cursor)
-                    self._insert_references(doi, stored_data.get('cited_papers', []), 'cited', cursor)
-        except sqlite3.Error as e:
-            print(f"Database error: {e}")
-            print(traceback.format_exc())
-
-    def _insert_references(self, source_doi: str, papers: List[Dict], ref_type: str, cursor):
-        """
-        Insert references for a given paper
-
-        Args:
-            source_doi (str): Canonical DOI/identifier of the source paper
-            papers (List[Dict]): List of related papers
-            ref_type (str): Type of reference (citing or cited)
-            cursor (sqlite3.Cursor): Database cursor
-        """
-        for paper in papers:
-            # DOI-less papers are still reachable via arXiv id or Semantic Scholar id
-            target_doi = paper_identifier(paper)
-            if target_doi:
-                cursor.execute('''
-                INSERT OR IGNORE INTO paper_references
-                (source_doi, target_doi, reference_type)
-                VALUES (?, ?, ?)
-                ''', (source_doi, target_doi, ref_type))
-
-    def get_paper_by_doi(self, doi: str) -> Optional[Dict]:
-        """
-        Retrieve a paper by its DOI
-
-        Args:
-            doi (str): Digital Object Identifier
-
-        Returns:
-            Optional[Dict]: Paper metadata or None
-        """
-        key = normalize_doi(doi) or doi
-        try:
-            with closing(self._connect()) as conn:
-                cursor = conn.cursor()
-                cursor.execute('SELECT * FROM papers WHERE doi = ?', (key,))
-                paper = cursor.fetchone()
-
-                if paper:
-                    raw_data = json.loads(paper['raw_data']) if paper['raw_data'] else {}
-                    if not isinstance(raw_data, dict):
-                        raw_data = {}
-                    # Neighbour lists live in raw_data (or the references table);
-                    # surface them at top level -- callers read them there.
-                    cited = raw_data.get('cited_papers')
-                    related = raw_data.get('related_papers')
-                    if cited is None or related is None:
-                        cited = cited or []
-                        related = related or []
-                        for ref_type, bucket in (('cited', cited), ('citing', related)):
-                            existing = {paper_identifier(x) for x in bucket}
-                            cursor.execute('''
-                                SELECT r.target_doi, p.title, p.year
-                                FROM paper_references r
-                                LEFT JOIN papers p ON p.doi = r.target_doi
-                                WHERE r.source_doi = ? AND r.reference_type = ?
-                            ''', (key, ref_type))
-                            for row in cursor.fetchall():
-                                if row['target_doi'] not in existing:
-                                    bucket.append({'doi': row['target_doi'],
-                                                   'title': row['title'] or 'Unknown',
-                                                   'year': row['year']})
-                                    existing.add(row['target_doi'])
-                    return {
-                        'doi': paper['doi'],
-                        'title': paper['title'],
-                        'authors': json.loads(paper['authors']) if paper['authors'] else [],
-                        'year': paper['year'],
-                        'abstract': paper['abstract'],
-                        'field': paper['field'],
-                        'retrieved_at': paper['retrieved_at'],
-                        'cited_papers': cited,
-                        'related_papers': related,
-                        'cache_version': raw_data.get('cache_version', 1),
-                        'raw_data': raw_data
-                    }
-                return None
-        except (sqlite3.Error, KeyError, ValueError) as e:
-            print(f"Database error: {e}")
+    def get_paper(self, identifier: str) -> Optional[Dict]:
+        key = normalize_doi(identifier) or identifier
+        if not key:
             return None
+        return self.get_papers([key]).get(key)
 
     def search_papers(self, query: str, limit: int = 10) -> List[Dict]:
-        """
-        Search papers by title or keywords
-
-        Args:
-            query (str): Search query
-            limit (int): Maximum number of results
-
-        Returns:
-            List[Dict]: Matching papers
-        """
+        """Search cached papers by title or field (local only)."""
         try:
-            with closing(self._connect()) as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                SELECT doi, title, authors, year, field
+            rows = self._conn.execute(
+                '''
+                SELECT id, title, authors, year, field
                 FROM papers
                 WHERE title LIKE ? OR field LIKE ?
                 LIMIT ?
-                ''', (f'%{query}%', f'%{query}%', limit))
-
-                results = []
-                for row in cursor.fetchall():
-                    results.append({
-                        'doi': row['doi'],
-                        'title': row['title'],
-                        'authors': json.loads(row['authors']) if row['authors'] else [],
-                        'year': row['year'],
-                        'field': row['field']
-                    })
-
-                return results
-        except (sqlite3.Error, KeyError, ValueError) as e:
-            print(f"Database search error: {e}")
+                ''',
+                (f"%{query}%", f"%{query}%", limit),
+            ).fetchall()
+        except sqlite3.Error:
             return []
+        results = []
+        for row in rows:
+            try:
+                authors = json.loads(row["authors"]) if row["authors"] else []
+            except (TypeError, ValueError):
+                authors = []
+            results.append({
+                "id": row["id"],
+                "doi": row["id"],
+                "title": row["title"],
+                "authors": authors,
+                "year": row["year"],
+                "field": row["field"],
+            })
+        return results
+
+    # ------------------------------------------------------------------
+    # Writes
+    # ------------------------------------------------------------------
+    def upsert_paper(
+        self,
+        identifier: str,
+        paper_data: Dict,
+        *,
+        fetched_at: float,
+        expires_at: float,
+        cache_version: Optional[int] = None,
+    ) -> None:
+        if not paper_data:
+            return
+        key = normalize_doi(identifier) or identifier
+        if not key:
+            return
+
+        title = paper_data.get("title") or "Unknown"
+        authors = json.dumps(paper_data.get("authors") or [])
+        year = paper_data.get("year")
+        if year == 0:
+            year = None
+        abstract = paper_data.get("abstract") or ""
+        field_value = paper_data.get("field") or "Unknown"
+        version = int(cache_version or paper_data.get("cache_version") or CACHE_VERSION)
+
+        with self._write_lock:
+            with self._conn:
+                self._conn.execute(
+                    '''
+                    INSERT INTO papers
+                    (id, title, year, authors, abstract, field, fetched_at,
+                     expires_at, cache_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        year = excluded.year,
+                        authors = excluded.authors,
+                        abstract = excluded.abstract,
+                        field = excluded.field,
+                        fetched_at = excluded.fetched_at,
+                        expires_at = excluded.expires_at,
+                        cache_version = excluded.cache_version
+                    ''',
+                    (
+                        key,
+                        title,
+                        year,
+                        authors,
+                        abstract,
+                        field_value,
+                        fetched_at,
+                        expires_at,
+                        version,
+                    ),
+                )
+                self._conn.execute(
+                    "DELETE FROM paper_edges WHERE source_id = ?", (key,)
+                )
+                self._insert_edges(
+                    self._conn,
+                    "paper_edges",
+                    key,
+                    "cited",
+                    paper_data.get("cited_papers") or [],
+                )
+                self._insert_edges(
+                    self._conn,
+                    "paper_edges",
+                    key,
+                    "referencing",
+                    paper_data.get("related_papers") or [],
+                )

@@ -3,7 +3,7 @@ from typing import Dict, Optional
 
 # Bump when the cached paper/neighbour payload shape changes. Older cached
 # rows are treated as stale and transparently refetched (see server._fetch_paper).
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 _ARXIV_NEW = r"\d{4}\.\d{4,5}(v\d+)?"
 _ARXIV_OLD = r"[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?"
@@ -77,6 +77,10 @@ def paper_identifier(paper: Dict) -> str:
     """Return the canonical graph/DB identifier for a neighbour paper dict."""
     if not isinstance(paper, dict):
         return ""
+
+    graph_id = paper.get("id")
+    if isinstance(graph_id, str) and graph_id.startswith(("DOI:", "ARXIV:", "S2:")):
+        return normalize_doi(graph_id)
 
     doi = paper.get("doi")
     if doi:
